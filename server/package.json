@@ -1,0 +1,26 @@
+{
+  "name": "collab-code-editor-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Node.js backend server for the Collab Code Editor",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "nodemon server.js",
+    "server-only": "node server-only.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.5.0",
+    "express": "^4.18.2",
+    "helmet": "^7.1.0",
+    "mongoose": "^9.7.3",
+    "socket.io": "^4.8.1",
+    "ws": "^8.20.0",
+    "y-websocket": "^1.5.0",
+    "yjs": "^13.6.30"
+  },
+  "devDependencies": {
+    "nodemon": "^3.0.2"
+  }
+}
