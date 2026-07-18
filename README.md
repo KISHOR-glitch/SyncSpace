@@ -1,216 +1,238 @@
-# SyncSpace
+# SyncSpace 🚀
 
-Real-time collaborative coding in the browser. Create rooms, edit shared files, manage access, and work on the same project with your team from a single web app.
+Real-time collaborative coding in the browser. Create rooms, edit shared files, manage access, and work on the same project with your team — live CRDT-synced editing with named cursors, a VS Code-style file explorer, and role-based access control.
 
-## Table of Contents
+## ✨ Features
 
-- [Overview](#overview)
-- [Features](#features)
-- [Tech Stack](#tech-stack)
-- [Getting Started](#getting-started)
-- [Available Scripts](#available-scripts)
-- [Environment Variables](#environment-variables)
-- [Project Structure](#project-structure)
-- [Deployment Notes](#deployment-notes)
-- [Troubleshooting](#troubleshooting)
-- [Contributing](#contributing)
-- [Roadmap Ideas](#roadmap-ideas)
-- [License](#license)
+- **Conflict-free real-time editing** — teammates type simultaneously; edits merge via CRDTs (Yjs), never overwrite
+- **Live presence** — every collaborator gets a stable personal color and a name label pinned to their cursor
+- **VS Code-style workspace** — file and folder explorer with inline create, rename, and delete
+- **Multi-file tabs** — switch between open files without losing context
+- **Role-based access control** — admin, editor, and viewer roles with a request/approve flow for read-only participants
+- **Project import & export** — upload individual files or entire folders; download the active project as a ZIP archive
+- **Syntax highlighting** — automatic highlighting based on file extension
+- **Invite links** — share a room via a generated link, no account required
 
-## Overview
+## 🛠️ Tech Stack
 
-SyncSpace is a multiplayer code editor built around shared rooms. It combines a React-based editing experience with Yjs-powered collaboration and a Node.js backend that serves both the app and the real-time sync layer.
-
-The project is aimed at developers who want:
-
-- real-time shared editing
-- multi-file project management
-- lightweight role-based access control
-- fast room sharing without heavy setup
-
-## Features
-
-### Real-Time Collaboration
-
-- Yjs CRDT syncing for conflict-free shared editing
-- live cursors so teammates can see where others are typing
-- per-file collaboration across the same room
-
-### Project Workspace
-
-- VS Code-style file and folder explorer
-- inline create, rename, and delete actions
-- multi-file tabs for switching between open files quickly
-
-### Access Control
-
-- admin, editor, and viewer roles
-- per-user write access toggles
-- request/approve edit flow for read-only participants
-
-### Project Import and Export
-
-- upload individual files or entire folders
-- preserve project structure during uploads
-- download the active project as a ZIP archive
-
-### Editor Experience
-
-- syntax highlighting based on file extension
-- light and dark theme support
-- room sharing through generated invite links
-
-## Tech Stack
-
-| Layer | Tools |
-| --- | --- |
+| Layer | Technology |
+|---|---|
 | Frontend | React, React Router, CodeMirror 5 |
-| Collaboration | Yjs, y-websocket, y-codemirror |
+| Editors | CodeMirror 5 (`y-codemirror`), Yjs CRDT awareness |
+| Real-time | Socket.IO, Yjs (CRDT) + y-protocols awareness |
 | Backend | Node.js, Express, Socket.IO |
-| Styling | Vanilla CSS with CSS variables |
-| Utilities | JSZip, UUID, React Hot Toast |
+| Database | MongoDB via Mongoose |
+| Utilities | JSZip, UUID, React Hot Toast, Vanilla CSS |
 
-## Getting Started
+## 🏗️ High-Level Design
+
+```mermaid
+flowchart TB
+    subgraph Client["Client — React + CodeMirror 5"]
+        Landing["Landing / Join pages"]
+        Dash["Room dashboard<br/>(create, join, invite)"]
+        Editor["Code editor<br/>CodeMirror 5 + y-codemirror"]
+        Explorer["File & folder explorer"]
+        Session["Y.Doc + Awareness"]
+        Editor --> Session
+    end
+
+    subgraph Backend["Backend — Express + Socket.IO"]
+        Auth["Room auth<br/>ownership · role checks"]
+        Rooms["Room module<br/>routes → controller → service"]
+        Gateway["Socket gateway<br/>membership-checked relay"]
+        Activity["Activity logger<br/>audit log of room events"]
+        Rooms --> Activity
+    end
+
+    DB[("MongoDB<br/>rooms · files · activity<br/>role membership")]
+
+    Client -- "REST (axios)" --> Backend
+    Session <-- "YJS_UPDATE / YJS_AWARENESS<br/>(binary delta)" --> Gateway
+    Auth --> DB
+    Rooms --> DB
+    Activity --> DB
+```
+
+**Separation of concerns:** MongoDB owns *all persistent state* (room metadata, file trees, membership, activity logs). The Socket.IO gateway owns *ephemeral relay* and holds zero document state — it fans out binary Yjs deltas to room members after a membership check.
+
+## 🔄 System Design Deep-Dives
+
+### 1. Real-time collaboration (CRDT)
+
+Document sync is conflict-free by construction: both editors bind to a shared `Y.Doc`, and Yjs (YATA algorithm) guarantees every replica converges to the identical state regardless of message order — Strong Eventual Consistency.
+
+```mermaid
+sequenceDiagram
+    participant A as User A (editor)
+    participant GW as Gateway (Socket.IO)
+    participant B as User B (editor)
+
+    Note over A,B: both users joined the same room ID
+    A->>GW: ROOM_JOIN {roomId}
+    GW->>GW: DB membership / role check
+    GW-->>B: USER_JOINED
+    B->>GW: YJS_UPDATE (full state push)
+    GW-->>A: YJS_UPDATE — late joiner catches up
+
+    loop every local edit
+        A->>GW: YJS_UPDATE (binary delta)
+        GW->>GW: socket.rooms.has(room)?
+        GW-->>B: YJS_UPDATE
+        B->>B: Y.applyUpdate(doc, delta, "remote")
+    end
+
+    A-)GW: YJS_AWARENESS (cursor pos, name, color)
+    GW--)B: YJS_AWARENESS → named colored caret
+```
+
+Key properties:
+- **The server is a dumb relay** — it never materializes documents, so scaling it means scaling message fan-out, not document computation
+- **Echo loops are prevented by origin tags**: remote updates are applied with `origin="remote"`, and the local update listener skips that origin
+- **Awareness (cursors, names, colors) is ephemeral** — a separate protocol that auto-expires, never persisted
+- **Per-user undo** — `Y.UndoManager` tracks origins, so Ctrl+Z undoes only your own edits
+
+### 2. Persistence: file saves → MongoDB
+
+File content changes are written to MongoDB via the REST API. The activity logger appends an immutable audit record for every room event.
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant API as room service
+    participant DB as MongoDB
+
+    Note over C: user saves / file changes
+    C->>API: PATCH /room/:id/file/:fileId {content}
+    API->>DB: update file content
+    API-->>C: 200 OK
+    API->>DB: append activity record
+
+    Note over C,DB: file create path
+    C->>API: POST /room/:id/file {name, type, parentId}
+    API->>DB: insert file node
+    API-->>C: 201 {fileId}
+    API->>API: emit FILE_CREATED to room socket
+```
+
+Design decisions worth knowing:
+- **Activity log is a separate collection** (`activities`) — removes any document size cap and enables full room history
+- **Role checks are DB-verified** on every REST call and at the socket gateway before any relay
+- **Embedded file tree** in the room document keeps file hierarchy reads to a single DB query
+
+### 3. Access control & roles
+
+```mermaid
+flowchart LR
+    Login["User joins room"] --> Check["DB role lookup<br/>(admin / editor / viewer)"]
+    Check --> Admin["Admin<br/>full control<br/>manage members"]
+    Check --> Editor["Editor<br/>read + write files"]
+    Check --> Viewer["Viewer<br/>read-only<br/>can request edit access"]
+    Viewer --> Request["Request edit access"]
+    Request --> Admin2["Admin approves → role upgraded"]
+```
+
+- Roles are enforced server-side — the client UI reflects the role, but write operations are rejected by the API if the role is insufficient
+- Room ownership is tracked in the DB; the owner can transfer or revoke roles
+- Socket relay is gated: the gateway checks room membership before forwarding any Yjs update
+
+### 4. Data model
+
+```js
+// Room document (MongoDB / Mongoose)
+{
+  roomId: String,         // unique short code used in invite links
+  name: String,
+  owner: String,          // userId of the room creator
+  members: [{
+    userId: String,
+    role: "admin" | "editor" | "viewer"
+  }],
+  files: [{               // embedded file tree
+    id: String,
+    name: String,
+    type: "file" | "folder",
+    parentId: String | null,
+    content: String
+  }],
+  createdAt: Date
+}
+
+// Activity document — separate collection, append-only audit log
+{
+  roomId: String,
+  activityId: String,     // UUID
+  socketId: String,
+  userName: String,
+  type: "join" | "leave" | "create" | "delete" | "rename" | "upload" | "permission" | "lock" | "unlock",
+  message: String,
+  meta: Object,           // e.g. { fileName, nodeId, role }
+  createdAt: Date         // event timestamp (indexed with roomId)
+}
+```
+
+## 🚀 Getting Started
 
 ### Prerequisites
 
-- Node.js 18 or later recommended
-- npm 9 or later
+- Node.js 18+
+- MongoDB (local `mongod` or [MongoDB Atlas](https://www.mongodb.com/atlas))
+- npm 9+
 
-### Installation
+### Setup
 
 ```bash
 git clone https://github.com/suresh1319/Collab-Code-Editor.git
 cd Collab-Code-Editor
 npm install
+
+# configure
+cp server/.env.example server/.env
+# fill in: PORT, CLIENT_ORIGIN, MONGODB_URI
+
+# run (two terminals)
+npm run dev        # starts frontend :3000 + backend :3001 together
 ```
 
-### Run Locally
-
-Start frontend and backend together:
+Or run separately:
 
 ```bash
-npm run dev
+npm run server     # backend only  → http://localhost:3001
+npm start          # frontend only → http://localhost:3000
 ```
 
-App endpoints:
+## 📁 Project Structure
 
-- frontend: `http://localhost:3000`
-- backend: `http://localhost:3001`
-
-If you want to run services separately:
-
-```bash
-npm run server
-npm start
 ```
-
-## Available Scripts
-
-| Command | Purpose |
-| --- | --- |
-| `npm start` | Start the React development server |
-| `npm run server` | Start the Express and Socket.IO backend with Nodemon |
-| `npm run dev` | Run frontend and backend together |
-| `npm run build` | Create a production build |
-| `npm test` | Run the React test suite |
-| `npm run prod` | Build the app and start the production server |
-| `npm run server-only` | Run the alternate standalone server entry |
-
-## Environment Variables
-
-Create a local `.env` file when needed.
-
-| Variable | Default | Description |
-| --- | --- | --- |
-| `PORT` | `3001` | Backend server port |
-| `CLIENT_ORIGIN` | `http://localhost:3000` | Allowed frontend origin for CORS |
-
-## Project Structure
-
-```text
 Collab-Code-Editor/
-|-- src/
-|   |-- components/      Reusable UI pieces such as the editor, explorer, tabs, and modals
-|   |-- hooks/           Shared React hooks such as code execution helpers
-|   |-- pages/           Route-level screens like landing, join, and editor
-|   |-- utils/           ZIP export, preview handling, and helper logic
-|   |-- Actions.js       Shared socket event constants
-|   |-- socket.js        Frontend socket initialization
-|-- server.js            Main Express + Socket.IO + Yjs entrypoint
-|-- build/               Production build output
-|-- README.md            Project documentation
+├── client/
+│   └── src/
+│       ├── components/   Reusable UI: editor, explorer, tabs, modals
+│       ├── hooks/        Shared React hooks (Yjs session, execution)
+│       ├── pages/        Route-level screens: landing, join, editor
+│       ├── utils/        ZIP export, preview handling, helpers
+│       ├── Actions.js    Shared socket event constants
+│       └── socket.js     Frontend socket initialization
+├── server/
+│   ├── models/           Mongoose schemas (Room, Activity, …)
+│   ├── controllers/      Route handler logic
+│   ├── routes/           Express route definitions
+│   ├── services/         Business logic layer
+│   ├── config/           DB connection
+│   └── server.js         Main Express + Socket.IO entrypoint
+└── package.json          Root scripts (dev, server, prod)
 ```
 
-## Deployment Notes
+## ⚖️ Trade-offs & Scaling Path
 
-SyncSpace serves the React build and the real-time collaboration backend from the same Node.js app, which makes deployment simpler than splitting the stack.
+| Current design | Why | At scale |
+|---|---|---|
+| MongoDB single instance | Simple, zero infra overhead | MongoDB replica set or Atlas |
+| Socket.IO single process | Low fan-out (small rooms) | Redis adapter + sticky sessions |
+| In-memory Yjs awareness | Ephemeral, never needs persistence | Same — awareness is by design transient |
+| File content embedded in room doc | Collocated with metadata, one query | Offload large content to S3/object store |
+| Activity in separate collection | Removes doc size cap, full history | Time-series collection or dedicated log store |
 
-Suggested production flow:
 
-```bash
-npm install
-npm run build
-node server.js
-```
 
-This setup works well on platforms such as Render or Railway as long as the deployed frontend origin matches `CLIENT_ORIGIN`.
 
-## Troubleshooting
-
-### App loads but rooms do not sync
-
-- confirm the frontend is pointing to the correct backend origin
-- verify the backend is running on the expected port
-- check browser console output for WebSocket connection errors
-
-### Changes are not reflected for collaborators
-
-- make sure all users joined the same room ID
-- verify the backend process did not restart mid-session
-- inspect `server.js` logs for socket or Yjs upgrade issues
-
-### Build or install problems
-
-- remove `node_modules` and reinstall with `npm install`
-- confirm your Node.js version is compatible with `react-scripts`
-
-## Contributing
-
-Contributions are welcome. A clean contribution flow helps maintainers review faster.
-
-### Suggested Workflow
-
-1. Fork the repository.
-2. Create a focused branch such as `fix/mobile-layout` or `docs/readme-onboarding`.
-3. Make one scoped change at a time.
-4. Run the most relevant verification command before opening the PR.
-5. Open a pull request with a short summary and exact test or verification commands.
-
-### Pull Request Guidance
-
-- keep PRs small and issue-focused
-- describe what changed and why
-- mention any known unrelated failures clearly
-- include screenshots or GIFs for visible UI changes when available
-
-### Commit Style
-
-Short, descriptive commit messages work best. Examples:
-
-- `fix: improve mobile editor layout`
-- `feat: add reusable public footer`
-- `docs: improve readme onboarding`
-
-## Roadmap Ideas
-
-These are not commitments, but useful directions for future contributors:
-
-- richer onboarding screenshots or demo GIFs
-- stronger mobile editor ergonomics
-- better execution diagnostics for the built-in runner
-- improved contributor docs and architectural diagrams
-
-## License
-
-MIT
